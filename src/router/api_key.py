@@ -1,6 +1,6 @@
 """API Key 管理接口 — 核心逻辑集中在 core/auth/api_key.py。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -27,6 +27,7 @@ from src.models.api_key import (
     ApiKeySummary,
     ApiKeyTestResponse,
 )
+from src.utils.time import as_utc, utcnow
 
 router = APIRouter(
     prefix="/api-keys",
@@ -48,7 +49,7 @@ async def create_api_key(
     key_id = uuid4()
     plain = generate_api_key()
     key_hash_value = hash_key(plain)
-    now = datetime.now(tz=timezone.utc)
+    now = utcnow()
 
     expires_at: datetime | None = None
     if payload.expires_in_days and payload.expires_in_days > 0:
@@ -60,7 +61,7 @@ async def create_api_key(
         key_hash=key_hash_value,
         encrypted_key=encrypt_key(plain),
         expires_at=expires_at,
-        created_at=now.replace(tzinfo=None),
+        created_at=now,
     )
     await save_key_record(session, record)
 
@@ -126,8 +127,7 @@ async def test_api_key(
     if record is None:
         return ApiKeyTestResponse(valid=False, reason="API Key 不存在")
 
-    now = datetime.now(tz=timezone.utc)
-    if record.expires_at is not None and record.expires_at < now:
+    if record.expires_at is not None and as_utc(record.expires_at) < utcnow():
         return ApiKeyTestResponse(
             valid=False, reason="API Key 已过期",
             name=record.name, expires_at=record.expires_at,

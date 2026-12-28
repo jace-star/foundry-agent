@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -20,6 +19,7 @@ from src.models.agent import (
     AgentSummary,
     AgentUpdateRequest,
 )
+from src.utils.time import utcnow
 
 AGENTS_PREFIX = "agents/"
 
@@ -165,7 +165,7 @@ async def create_agent(payload: AgentCreateRequest):
                     detail="Agent 标识已存在。",
                 )
 
-        now = datetime.now(tz=timezone.utc)
+        now = utcnow()
         agent = AgentConfig(
             id=uuid4().hex,
             key=payload.key,
@@ -217,7 +217,7 @@ async def update_agent(agent_key: str, payload: AgentUpdateRequest):
         update_data = payload.model_dump(exclude_unset=True, exclude={"system_prompt"})
         for field, value in update_data.items():
             setattr(agent, field, value)
-        agent.updated_at = datetime.now(tz=timezone.utc)
+        agent.updated_at = utcnow()
         await _save_config(agent)
 
         if payload.system_prompt is not None:

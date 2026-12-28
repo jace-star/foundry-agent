@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID
 
 from cryptography.fernet import Fernet
@@ -17,6 +17,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.models.api_key import ApiKey
+from src.utils.time import as_utc, utcnow
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +113,7 @@ async def validate_api_key(session: AsyncSession, raw_key: str) -> ApiKey | None
         return None
 
     target_hash = hash_key(raw_key)
-    now = datetime.now(tz=timezone.utc)
+    now = utcnow()
 
     result = await session.exec(
         select(ApiKey).where(ApiKey.key_hash == target_hash)
@@ -120,7 +121,7 @@ async def validate_api_key(session: AsyncSession, raw_key: str) -> ApiKey | None
     record = result.one_or_none()
     if record is None:
         return None
-    if record.expires_at is not None and record.expires_at < now:
+    if record.expires_at is not None and as_utc(record.expires_at) < now:
         return None
 
     # 刷新 last_used_at（失败不影响请求）

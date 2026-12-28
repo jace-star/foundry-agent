@@ -34,9 +34,9 @@ const isFinal = computed(() =>
       mode="chat"
       :content="text"
       :final="isFinal"
+      smooth-streaming="auto"
       :render-batch-size="16"
       :render-batch-delay="8"
-      :max-live-nodes="0"
     />
   </div>
 </template>

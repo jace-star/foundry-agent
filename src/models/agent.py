@@ -1,9 +1,11 @@
 """Agent 配置相关的数据模型。"""
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pydantic import BaseModel, Field, field_validator
+
+from src.utils.time import utcnow
 
 # key 只允许字母、数字、下划线、连字符
 _KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -31,8 +33,8 @@ class AgentConfig(BaseModel):
     # 是否为首页默认智能体
     is_home: bool = False
     # 时间戳，ISO 8601 格式字符串
-    created_at: datetime = Field(default_factory=lambda: datetime.now(tz=timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(tz=timezone.utc))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
 
     @field_validator("key")
     @classmethod

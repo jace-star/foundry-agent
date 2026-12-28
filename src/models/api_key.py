@@ -4,17 +4,14 @@ API Key 是全局服务凭证，供外部程序调用 Agent API。
 持有有效 API Key 即可访问大部分接口（除用户管理和 API Key 管理外）。
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 from sqlalchemy import Text
 from sqlmodel import Field, SQLModel
 
-
-def _utcnow() -> datetime:
-    """返回 naive UTC 时间，与数据库 TIMESTAMP WITHOUT TIME ZONE 列匹配。"""
-    return datetime.now(tz=timezone.utc).replace(tzinfo=None)
+from src.utils.time import utcnow
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +33,7 @@ class ApiKey(SQLModel, table=True):
     encrypted_key: str = Field(default="", sa_type=Text)
     # 过期时间，None 表示永不过期
     expires_at: datetime | None = Field(default=None)
-    created_at: datetime = Field(default_factory=_utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
     last_used_at: datetime | None = Field(default=None)
 
 

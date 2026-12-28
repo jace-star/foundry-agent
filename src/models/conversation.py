@@ -6,7 +6,7 @@ ConversationEvent — 事件流（每行一个事件，纯追加）
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
@@ -14,10 +14,7 @@ from sqlalchemy import JSON, Column
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
-
-def _utcnow() -> datetime:
-    """返回 naive UTC 时间，与数据库 TIMESTAMP(6) WITHOUT TIME ZONE 列匹配。"""
-    return datetime.now(tz=timezone.utc).replace(tzinfo=None)
+from src.utils.time import utcnow
 
 
 # ---------------------------------------------------------------------------
@@ -35,8 +32,8 @@ class Conversation(SQLModel, table=True):
     api_key_id: UUID | None = Field(default=None, foreign_key="api_keys.id", index=True)
     title: str = Field(default="", max_length=256)
     agent_key: str = Field(default="", max_length=64, index=True)
-    created_at: datetime = Field(default_factory=_utcnow)
-    last_active_at: datetime = Field(default_factory=_utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
+    last_active_at: datetime = Field(default_factory=utcnow)
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +55,7 @@ class ConversationEvent(SQLModel, table=True):
         # JSON 可移植；PostgreSQL 上优先使用 JSONB
         sa_column=Column(JSON().with_variant(JSONB(), "postgresql")),
     )
-    created_at: datetime = Field(default_factory=_utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
 
 
 # ---------------------------------------------------------------------------

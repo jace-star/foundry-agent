@@ -158,6 +158,11 @@ async def chat_messages(
                 history_messages, input_event, principal,
             ),
             media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     # 非流式
@@ -193,7 +198,7 @@ async def _stream_wrapper(
     input_event: dict,
     principal: AuthPrincipal,
 ):
-    """SSE 流式响应：yield input 事件 → 启动后台 Agent → 订阅 Redis → 转发事件。"""
+    """SSE 流式响应：先订 Redis，再开后台 Agent，避免漏掉前面的 chunk。"""
     is_stateful = payload.stateful and conversation_id is not None
 
     yield f"data: {json.dumps(input_event, ensure_ascii=False)}\n\n"
@@ -203,26 +208,26 @@ async def _stream_wrapper(
         if principal.type == "user"
         else uuid_module.UUID(principal.api_key.id)
     )
-    agent_task = await TaskManager.create(
-        RunningTask(
-            task_id=task_id,
-            conversation_id=conversation_id,
-            owner_type=principal.type,
-            owner_id=owner_id,
-        ),
-        _run_agent_background(
-            task_id, conversation_id, system_prompt, skills, tools,
-            payload.prompt, agent_key, history_messages, is_stateful,
-        ),
-    )
-
     from src.ext.redis import get_redis as _get_redis
 
+    redis = await _get_redis()
+    channel = TaskManager.channel(task_id)
+    pubsub = redis.pubsub()
+    agent_task = None
     try:
-        redis = await _get_redis()
-        channel = TaskManager.channel(task_id)
-        pubsub = redis.pubsub()
         await pubsub.subscribe(channel)
+        agent_task = await TaskManager.create(
+            RunningTask(
+                task_id=task_id,
+                conversation_id=conversation_id,
+                owner_type=principal.type,
+                owner_id=owner_id,
+            ),
+            _run_agent_background(
+                task_id, conversation_id, system_prompt, skills, tools,
+                payload.prompt, agent_key, history_messages, is_stateful,
+            ),
+        )
 
         async for message in pubsub.listen():
             if message["type"] != "message":
@@ -246,10 +251,11 @@ async def _stream_wrapper(
             await pubsub.unsubscribe(channel)
         except Exception:
             pass
-        try:
-            await agent_task
-        except Exception:
-            pass
+        if agent_task is not None:
+            try:
+                await agent_task
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -301,22 +307,14 @@ async def _run_agent_background(
                 chunk = event.get("content")
                 if chunk is not None:
                     accumulated_text += chunk
-                await TaskManager.publish_event(task_id, event)
-                continue
-
-            if etype == "message_start":
+            elif etype == "message_start":
                 accumulated_text = ""
                 await _save(event)
-                await TaskManager.publish_event(task_id, event)
-                continue
-
-            if etype == "message_end":
+            elif etype == "message_end":
                 await _flush_message()
                 await _save(event)
-                await TaskManager.publish_event(task_id, event)
-                continue
-
-            await _save(event)
+            else:
+                await _save(event)
             await TaskManager.publish_event(task_id, event)
 
     except asyncio.CancelledError:
@@ -359,6 +357,7 @@ async def _load_mcp_tools(tool_servers: list[str]) -> list:
 
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from src.utils.mcp_client import MCPServerConfig, _connection_map
+    from src.utils.openapi_tools import build_openapi_tools, fetch_openapi_spec, is_openapi_connection
 
     try:
         servers = []
@@ -379,9 +378,47 @@ async def _load_mcp_tools(tool_servers: list[str]) -> list:
     if not servers:
         return []
 
-    try:
-        client = MultiServerMCPClient(_connection_map(servers))
-        return await client.get_tools()
-    except Exception:
-        logger.opt(exception=True).warning("加载 MCP 工具失败，LLM 将无 MCP 工具可用")
-        return []
+    tools = []
+    openapi_servers = [server for server in servers if is_openapi_connection(server.connection)]
+    mcp_servers = [server for server in servers if server not in openapi_servers]
+    if mcp_servers:
+        try:
+            client = MultiServerMCPClient(_connection_map(mcp_servers))
+            loaded = await client.get_tools()
+            tools.extend(await _attach_mcp_schemas(client, mcp_servers, loaded))
+        except Exception:
+            logger.opt(exception=True).warning("加载 MCP 工具失败，已跳过")
+    for server in openapi_servers:
+        try:
+            connection = server.connection
+            endpoint = str(connection.get("url") or "")
+            headers = connection.get("headers") or {}
+            spec = await fetch_openapi_spec(endpoint, headers)
+            tools.extend(build_openapi_tools(spec, endpoint=endpoint, headers=headers))
+        except Exception:
+            logger.opt(exception=True).warning("加载 OpenAPI 工具失败: {}", server.name)
+    return tools
+
+
+async def _attach_mcp_schemas(client, servers, tools: list):
+    """把 MCP 原始输入输出 schema 挂到工具上，字段注释才能进提示词。"""
+    from src.utils.mcp_client import list_mcp_tools
+
+    schemas = {}
+    for server in servers:
+        try:
+            for raw in await list_mcp_tools(client, server.name):
+                schemas[raw.name] = raw
+        except Exception:
+            logger.opt(exception=True).warning("读取 MCP 工具 schema 失败: {}", server.name)
+    for tool in tools:
+        raw = schemas.get(tool.name)
+        if raw is None:
+            continue
+        metadata = dict(tool.metadata or {})
+        if raw.inputSchema:
+            metadata["input_schema"] = raw.inputSchema
+        if raw.outputSchema:
+            metadata["output_schema"] = raw.outputSchema
+        tool.metadata = metadata
+    return tools

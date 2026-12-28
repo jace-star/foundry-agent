@@ -6,12 +6,14 @@ User 同时是 SQLModel ORM 模型和 Pydantic 模型 —— 无需 Entity / Rec
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, field_validator
 from sqlalchemy import Text
 from sqlmodel import Field, SQLModel
+
+from src.utils.time import utcnow
 
 
 _ACCOUNT_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -32,11 +34,6 @@ def parse_uuid(raw: str | UUID) -> UUID | None:
         return None
 
 
-def _utcnow() -> datetime:
-    """返回 naive UTC 时间，与数据库 TIMESTAMP WITHOUT TIME ZONE 列匹配。"""
-    return datetime.now(tz=timezone.utc).replace(tzinfo=None)
-
-
 # ---------------------------------------------------------------------------
 # 持久化 + 公共模型（继承复用）
 # ---------------------------------------------------------------------------
@@ -50,8 +47,8 @@ class UserBase(SQLModel):
     name: str = Field(default="", max_length=128)
     role: str = Field(default="user", max_length=64)
     is_active: bool = True
-    created_at: datetime = Field(default_factory=_utcnow)
-    updated_at: datetime = Field(default_factory=_utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class User(UserBase, table=True):

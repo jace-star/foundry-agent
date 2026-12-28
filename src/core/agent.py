@@ -1,331 +1,83 @@
-"""Agent 运行时，预处理 + LangGraph 编排。
+"""Agent 运行时：结构化决策循环，只有对用户说的话才流式输出。
 
-调用链：
-  _prepare（技能选择 → Prompt 组装 → 工具过滤，Graph 外）
-    → Graph: START → call_llm → (call_tool → call_llm)* → END
+每一步模型返回 Decision（tool 或 speak）。
+tool 执行 load_skill 或 MCP，结果写回对话后再决定。
+speak 用无工具的流式调用产出正文；done=true 时结束。
 """
 
 from __future__ import annotations
 
 import asyncio
-from functools import lru_cache
-from typing import Annotated, TypedDict
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from typing import Any, Literal, Protocol
 
-from loguru import logger
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
-from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
-from langgraph.graph.state import CompiledStateGraph
+from loguru import logger
+from pydantic import BaseModel, Field
 
 from src.ext.llm import get_llm
 from src.models.skill import SkillConfig
 from src.utils.prompt import build_context_prompt
+from src.utils.tool_schema import describe_tool
 
-
-# ── State ──────────────────────────────────────────────────────────────────────
-
-class AgentState(TypedDict):
-    """Graph 执行期状态，仅保留 LLM → 工具循环所需的字段。"""
-    messages: Annotated[list[BaseMessage], add_messages]
-    system_prompt: str
-    tools: list[BaseTool]
-
-
-# ── 预处理：技能选择 → Prompt 组装 → 工具过滤 ───────────────────────────────
-
-
-def _build_select_skill_tool(skills: list[SkillConfig]) -> BaseTool:
-    """构建技能选择工具，供 LLM 通过 tool calling 选择技能。"""
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
-    skill_names = [s.name for s in skills]
-    skill_desc = ", ".join(f"{s.name}({s.description or '无描述'})" for s in skills)
-
-    class SelectSkillInput(BaseModel):
-        skills: list[str] = Field(
-            description=f"需要激活的技能标识列表，可选值: {skill_desc}，无需激活则为空数组"
-        )
-
-    def select_skill(skills: list[str]) -> str:
-        valid = set(skill_names)
-        selected = [s for s in skills if s in valid]
-        return f"已激活技能: {', '.join(selected) if selected else '无'}"
-
-    tool = StructuredTool.from_function(
-        func=select_skill,
-        name="select_skill",
-        description="选择需要激活的技能。根据用户问题判断需要哪些技能能力。",
-        args_schema=SelectSkillInput,
-    )
-    return tool
-
-
-SKILL_SELECT_SYSTEM_PROMPT = """你是一个技能路由器。根据用户的问题，判断需要激活哪些技能。
-
-可用技能列表：
-{skills_list}
-
-请分析用户问题，调用 select_skill 工具选择需要激活的技能。"""
-
-
-async def _do_select_skills(
-    skills: list[SkillConfig], user_msg: BaseMessage, context: str,
-) -> list[str]:
-    """LLM 通过 tool calling 选择需要激活的技能，返回技能名列表。"""
-    if not skills:
-        return []
-
-    skills_desc = "\n".join(
-        f"- {s.name}: {s.description or '无描述'}"
-        for s in skills
-    )
-    system_msg = SKILL_SELECT_SYSTEM_PROMPT.format(skills_list=skills_desc)
-    system_msg = f"{system_msg}\n\n{context}"
-
-    select_tool = _build_select_skill_tool(skills)
-    llm = get_llm().bind_tools([select_tool], tool_choice="required")
-
-    try:
-        response = await llm.ainvoke([
-            SystemMessage(content=system_msg),
-            user_msg,
-        ])
-        if response.tool_calls:
-            for tc in response.tool_calls:
-                if tc["name"] == "select_skill":
-                    selected = tc["args"].get("skills", [])
-                    valid_names = {s.name for s in skills}
-                    active = [n for n in selected if n in valid_names]
-                    logger.info("技能选择结果: {}", active if active else "无")
-                    return active
-    except Exception:
-        logger.opt(exception=True).warning("技能选择调用失败，回退为空技能列表")
-
-    return []
-
-
-def _do_build_prompt(
-    agent_prompt: str,
-    skills: list[SkillConfig],
-    active_names: list[str],
-    context: str,
-) -> str:
-    """组装最终 system prompt：agent prompt + 激活的技能 prompt + 上下文。"""
-    parts: list[str] = []
-
-    if agent_prompt:
-        parts.append(agent_prompt)
-
-    skills_map = {s.name: s for s in skills}
-    for name in active_names:
-        skill = skills_map.get(name)
-        if skill and skill.system_prompt:
-            parts.append(skill.system_prompt)
-
-    if context:
-        parts.append(context)
-
-    return "\n\n".join(parts)
-
-
-def _do_filter_tools(
-    all_tools: list[BaseTool],
-    skills: list[SkillConfig],
-    active_names: list[str],
-) -> list[BaseTool]:
-    """根据激活技能的 allowed_tools 过滤可用工具。"""
-    if not all_tools:
-        return []
-
-    skills_map = {s.name: s for s in skills}
-    allowed_set: set[str] | None = None
-
-    for name in active_names:
-        skill = skills_map.get(name)
-        if not skill:
-            continue
-        allowed = skill.allowed_tools or "*"
-        if allowed == "*":
-            return all_tools  # 全部工具
-        tool_names = {t.strip() for t in allowed.split(",") if t.strip()}
-        if allowed_set is None:
-            allowed_set = tool_names
-        else:
-            allowed_set |= tool_names
-
-    if allowed_set is None:
-        return []
-
-    if not allowed_set:
-        logger.warning(
-            "激活技能的工具白名单为空（skills={}），LLM 将无工具可用",
-            active_names,
-        )
-
-    return [t for t in all_tools if t.name in allowed_set]
-
-
-async def _prepare(
-    agent_prompt: str,
-    skills: list[SkillConfig],
-    tools: list[BaseTool],
-    user_msg: BaseMessage,
-) -> tuple[str, list[BaseTool], list[str]]:
-    """预处理管道：技能选择 → Prompt 组装 → 工具过滤。
-
-    在 Graph 之外执行，返回 (system_prompt, filtered_tools, active_skill_names)。
-    """
-    context = build_context_prompt()
-    active_names = await _do_select_skills(skills, user_msg, context)
-    system_prompt = _do_build_prompt(agent_prompt, skills, active_names, context)
-    filtered_tools = _do_filter_tools(tools, skills, active_names)
-    return system_prompt, filtered_tools, active_names
-
-
-# ── LLM 调用 ──────────────────────────────────────────────────────────────────
-
-# LLM 调用重试配置
 _LLM_MAX_RETRIES = 3
-_LLM_RETRY_BASE_DELAY = 1.0  # 秒
+_LLM_RETRY_BASE_DELAY = 1.0
+_MAX_STEPS = 8
+_LOAD_SKILL = "load_skill"
 
-# 最多允许 LLM 发起的工具调用轮数；达到后强制进入最终文本回复
-_MAX_TOOL_ROUNDS = 3
+_DECIDE_INSTRUCTION = "只决定下一步，不要写给用户的正文。技能与当前问题相符才调用 load_skill。"
+
+
+class Decision(BaseModel):
+    """模型每一步的控制信号，不含给用户看的正文。"""
+
+    kind: Literal["tool", "speak"] = Field(description="tool=调用工具，speak=对用户说话")
+    name: str = Field(default="", description="工具名，仅 kind=tool")
+    args: dict[str, Any] = Field(default_factory=dict, description="工具参数，仅 kind=tool")
+    done: bool = Field(default=False, description="最终答复为 true，中途说明为 false")
+
+
+class AgentModel(Protocol):
+    async def decide(self, messages: list[BaseMessage]) -> Decision: ...
+
+    def stream_speak(
+        self, messages: list[BaseMessage], *, done: bool,
+    ) -> AsyncIterator[str]: ...
 
 
 def _is_retryable(exc: Exception) -> bool:
-    """判断 LLM 调用异常是否可重试。4xx（除 429）为不可重试错误。"""
-    status = (
-        getattr(exc, "status_code", None)
-        or getattr(exc, "http_status", None)
-    )
+    """4xx（除 429）不重试。"""
+    status = getattr(exc, "status_code", None) or getattr(exc, "http_status", None)
     if isinstance(status, int) and 400 <= status < 500 and status != 429:
         return False
     return True
 
 
-async def call_llm(state: AgentState) -> dict:
-    """用组装好的 prompt 和工具调用 LLM，失败时自动重试（指数退避）。"""
-    llm = get_llm()
-    tools = state["tools"]
-    tool_rounds = sum(
-        1
-        for msg in state["messages"]
-        if isinstance(msg, AIMessage) and msg.tool_calls
-    )
-    max_tool_rounds_reached = tool_rounds >= _MAX_TOOL_ROUNDS
-    if tools and not max_tool_rounds_reached:
-        llm_with_tools = llm.bind_tools(tools)
-    else:
-        if tools and max_tool_rounds_reached:
-            logger.info("工具调用已达到 {} 轮，本轮不再绑定工具，强制文本回复", _MAX_TOOL_ROUNDS)
-        llm_with_tools = llm
-
-    # 构建消息
-    messages: list[BaseMessage] = []
-    if state["system_prompt"]:
-        messages.append(SystemMessage(content=state["system_prompt"]))
-    messages.extend(state["messages"])
-
+async def _retry(call: Callable[[], Awaitable[Any]]) -> Any:
     last_exc: Exception | None = None
     for attempt in range(1, _LLM_MAX_RETRIES + 1):
         try:
-            response = await llm_with_tools.ainvoke(messages)
-            return {"messages": [response]}
+            return await call()
         except Exception as exc:
             if not _is_retryable(exc):
                 raise
             last_exc = exc
-            if attempt < _LLM_MAX_RETRIES:
-                delay = _LLM_RETRY_BASE_DELAY * (2 ** (attempt - 1))
-                logger.warning(
-                    "LLM 调用失败 (第 {}/{} 次)，{} 秒后重试: {}",
-                    attempt, _LLM_MAX_RETRIES, delay, exc,
-                )
-                await asyncio.sleep(delay)
-            else:
-                logger.error(
-                    "LLM 调用失败，已达最大重试次数 {}: {}", _LLM_MAX_RETRIES, exc,
-                )
-
+            if attempt >= _LLM_MAX_RETRIES:
+                logger.error("LLM 调用失败，已达最大重试次数 {}: {}", _LLM_MAX_RETRIES, exc)
+                break
+            delay = _LLM_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            logger.warning(
+                "LLM 调用失败 (第 {}/{} 次)，{} 秒后重试: {}",
+                attempt, _LLM_MAX_RETRIES, delay, exc,
+            )
+            await asyncio.sleep(delay)
     raise last_exc  # type: ignore[misc]
 
 
-# ── 路由逻辑 ──────────────────────────────────────────────────────────────────
-
-def should_call_tool(state: AgentState) -> str:
-    """判断 LLM 是否请求调用工具。"""
-    last_message = state["messages"][-1]
-    if isinstance(last_message, AIMessage) and last_message.tool_calls:
-        return "call_tool"
-    return END
-
-
-# ── 工具执行 ──────────────────────────────────────────────────────────────────
-
-async def call_tool(state: AgentState) -> dict:
-    """执行 LLM 请求的工具调用。"""
-    last_message = state["messages"][-1]
-    if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
-        return {"messages": []}
-
-    # 构建工具名 → 工具实例的映射
-    tools_map = {t.name: t for t in state["tools"]}
-
-    # 执行所有工具调用
-    results = []
-    for tool_call in last_message.tool_calls:
-        tool_name = tool_call["name"]
-        tool = tools_map.get(tool_name)
-        if tool is None:
-            logger.warning("工具 '{}' 不在可用工具列表中（可用: {}）", tool_name, list(tools_map.keys()))
-            results.append(
-                ToolMessage(content=f"工具 {tool_name} 不存在", tool_call_id=tool_call["id"], name=tool_name)
-            )
-            continue
-        try:
-            output = await tool.ainvoke(tool_call["args"])
-            results.append(ToolMessage(content=str(output), tool_call_id=tool_call["id"], name=tool_name))
-        except Exception as e:
-            logger.opt(exception=True).warning(
-                "工具 '{}' 执行失败, args={}: {}",
-                tool_name, tool_call.get("args", {}), e,
-            )
-            results.append(ToolMessage(content=f"工具执行失败: {e}", tool_call_id=tool_call["id"], name=tool_name))
-
-    return {"messages": results}
-
-
-# ── 构建 Graph ────────────────────────────────────────────────────────────────
-
-@lru_cache
-def build_agent_graph() -> CompiledStateGraph:
-    """构建 LangGraph agent 图，仅处理 LLM ↔ 工具的循环。"""
-    graph = StateGraph(AgentState)
-
-    graph.add_node("call_llm", call_llm)
-    graph.add_node("call_tool", call_tool)
-
-    graph.add_edge(START, "call_llm")
-    graph.add_conditional_edges("call_llm", should_call_tool, {
-        "call_tool": "call_tool",
-        END: END,
-    })
-    graph.add_edge("call_tool", "call_llm")
-
-    return graph.compile()
-
-
-# ── 内容提取 ──────────────────────────────────────────────────────────────────
-
 def _extract_text(content: str | list[dict] | None) -> str:
-    """从消息 content 中安全提取纯文本。
-
-    LangChain 消息的 content 可能是:
-      - str: 纯文本模型
-      - list[dict]: 多模态模型（如 GPT-4V），每项为 {"type": "text", "text": "..."} 或 {"type": "image_url", ...}
-    """
+    """从消息 content 中取出纯文本。"""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -339,61 +91,183 @@ def _extract_text(content: str | list[dict] | None) -> str:
     return str(content)
 
 
-# ── 对外接口 ──────────────────────────────────────────────────────────────────
-
-async def _build_initial_state(
-    agent_prompt: str,
-    skills: list[SkillConfig],
-    tools: list[BaseTool],
-    user_message: str,
-    history_messages: list[BaseMessage] | None = None,
-) -> tuple[AgentState, list[str]]:
-    """构建 Graph 初始 state。返回 (state, active_skill_names)。
-
-    history_messages 为历史 LangChain 消息列表，会拼接到当前用户输入之前，
-    使 LLM 能感知上一轮对话上下文。
-    """
-    user_msg = HumanMessage(content=user_message)
-    system_prompt, filtered_tools, active_names = await _prepare(
-        agent_prompt, skills, tools, user_msg,
-    )
-    messages: list[BaseMessage] = []
-    if history_messages:
-        messages.extend(history_messages)
-    messages.append(user_msg)
-
-    state: AgentState = {
-        "messages": messages,
-        "system_prompt": system_prompt,
-        "tools": filtered_tools,
-    }
-    return state, active_names
+def _skill_catalog(skills: Sequence[SkillConfig]) -> str:
+    if not skills:
+        return ""
+    lines = [f"- {skill.name}: {skill.description or '无描述'}" for skill in skills]
+    return "技能目录:\n" + "\n".join(lines)
 
 
-async def run_agent(
-    system_prompt: str,
-    skills: list[SkillConfig],
-    tools: list[BaseTool],
-    user_message: str,
-    agent_key: str = "",
-    history_messages: list[BaseMessage] | None = None,
-    conversation_id: str | None = None,
+def _allowed_mcp_tools(
+    all_tools: Sequence[BaseTool],
+    skills: Sequence[SkillConfig],
+    loaded_names: Sequence[str],
+) -> list[BaseTool]:
+    """按已加载技能的 allowed_tools 收窄 MCP。未加载任何技能时不放开。"""
+    if not loaded_names:
+        return []
+
+    skills_map = {skill.name: skill for skill in skills}
+    allowed: set[str] | None = None
+    for name in loaded_names:
+        skill = skills_map.get(name)
+        if skill is None:
+            continue
+        spec = (skill.allowed_tools or "*").strip()
+        if spec == "*":
+            return list(all_tools)
+        names = {item.strip() for item in spec.split(",") if item.strip()}
+        allowed = names if allowed is None else allowed | names
+
+    if not allowed:
+        return []
+    return [tool for tool in all_tools if tool.name in allowed]
+
+
+def _tool_section(
+    *,
+    skills: Sequence[SkillConfig],
+    mcp_tools: Sequence[BaseTool],
+    offer_load_skill: bool,
 ) -> str:
-    """运行 agent，返回最终回复文本。"""
-    state, _active_names = await _build_initial_state(
-        system_prompt, skills, tools, user_message,
-        history_messages=history_messages,
-    )
+    lines: list[str] = []
+    if offer_load_skill:
+        names = ", ".join(skill.name for skill in skills)
+        lines.append(
+            f"- {_LOAD_SKILL}: 加载技能全文，参数 name 为技能名。可选: {names}"
+        )
+    for tool in mcp_tools:
+        lines.append(describe_tool(tool))
+    if not lines:
+        return "当前没有可调用工具。请使用 kind=speak 且 done=true。"
+    return "当前可调用工具:\n" + "\n".join(lines)
 
-    graph = build_agent_graph()
-    result = await graph.ainvoke(state)
 
-    # 提取最后一条 AI 消息
-    for msg in reversed(result["messages"]):
-        if isinstance(msg, AIMessage) and msg.content:
-            return msg.content
+def _compose_system(
+    agent_prompt: str,
+    skills: Sequence[SkillConfig],
+    mcp_tools: Sequence[BaseTool],
+    *,
+    offer_load_skill: bool,
+) -> str:
+    parts = [
+        agent_prompt,
+        _skill_catalog(skills),
+        build_context_prompt(),
+        _tool_section(skills=skills, mcp_tools=mcp_tools, offer_load_skill=offer_load_skill),
+    ]
+    return "\n\n".join(part for part in parts if part)
 
-    return ""
+
+def _decision_args(decision: Decision) -> dict[str, Any]:
+    args = decision.args or {}
+    if isinstance(args, dict):
+        return args
+    return {}
+
+
+class LiveModel:
+    """控制步骤走结构化输出，正文走无工具流式调用。"""
+
+    async def decide(self, messages: list[BaseMessage]) -> Decision:
+        return await _retry(lambda: self._decide_once(messages))
+
+    async def _decide_once(self, messages: list[BaseMessage]) -> Decision:
+        llm = get_llm().with_structured_output(Decision, method="function_calling")
+        first = messages[0]
+        base = first.content if isinstance(first, SystemMessage) else ""
+        prompt: list[BaseMessage] = [
+            SystemMessage(content=f"{base}\n\n{_DECIDE_INSTRUCTION}"),
+            *messages[1:],
+        ]
+        result = await llm.ainvoke(prompt)
+        if isinstance(result, Decision):
+            return result
+        return Decision.model_validate(result)
+
+    async def stream_speak(
+        self, messages: list[BaseMessage], *, done: bool,
+    ) -> AsyncIterator[str]:
+        note = "只输出给用户的最终正文，不要输出 JSON。" if done else (
+            "只输出给用户的一句短说明，后面还会继续处理。不要输出 JSON。"
+        )
+        prompt: list[BaseMessage] = [*messages, SystemMessage(content=note)]
+        started = False
+        last_exc: Exception | None = None
+        for attempt in range(1, _LLM_MAX_RETRIES + 1):
+            try:
+                async for chunk in get_llm().astream(prompt):
+                    text = _extract_text(chunk.content)
+                    if not text:
+                        continue
+                    started = True
+                    yield text
+                return
+            except Exception as exc:
+                if started or not _is_retryable(exc):
+                    raise
+                last_exc = exc
+                if attempt >= _LLM_MAX_RETRIES:
+                    break
+                delay = _LLM_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                logger.warning(
+                    "流式回复失败 (第 {}/{} 次)，{} 秒后重试: {}",
+                    attempt, _LLM_MAX_RETRIES, delay, exc,
+                )
+                await asyncio.sleep(delay)
+        raise last_exc  # type: ignore[misc]
+
+
+def _refresh_system(
+    messages: list[BaseMessage],
+    agent_prompt: str,
+    skills: Sequence[SkillConfig],
+    mcp_tools: Sequence[BaseTool],
+    *,
+    offer_load_skill: bool,
+) -> None:
+    messages[0] = SystemMessage(content=_compose_system(
+        agent_prompt, skills, mcp_tools, offer_load_skill=offer_load_skill,
+    ))
+
+
+async def _run_named_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    skills: Sequence[SkillConfig],
+    mcp_tools: Sequence[BaseTool],
+    loaded: list[str],
+) -> str:
+    if name == _LOAD_SKILL:
+        skill_name = str(args.get("name") or args.get("skill") or "").strip()
+        skill = next((item for item in skills if item.name == skill_name), None)
+        if skill is None:
+            return f"未知技能 {skill_name}"
+        if skill_name not in loaded:
+            loaded.append(skill_name)
+        return skill.system_prompt or f"已加载技能 {skill_name}"
+
+    tool = next((item for item in mcp_tools if item.name == name), None)
+    if tool is None:
+        available = sorted(item.name for item in mcp_tools)
+        logger.warning("工具 '{}' 不在可用工具列表中（可用: {}）", name, available)
+        return f"工具 {name} 不存在"
+    try:
+        output = await tool.ainvoke(args)
+    except Exception as exc:
+        logger.opt(exception=True).warning("工具 '{}' 执行失败, args={}: {}", name, args, exc)
+        return f"工具执行失败: {exc}"
+    return str(output)
+
+
+async def _emit(event: dict, event_callback) -> dict:
+    if event_callback:
+        try:
+            await event_callback(event)
+        except Exception:
+            logger.opt(exception=True).warning("event_callback 执行失败")
+    return event
 
 
 async def stream_agent(
@@ -405,88 +279,86 @@ async def stream_agent(
     history_messages: list[BaseMessage] | None = None,
     event_callback=None,
     conversation_id: str | None = None,
+    model: AgentModel | None = None,
 ):
-    """流式运行 agent，yield 每个事件。
+    """流式运行 agent，yield SSE 事件。事件名与原接口一致。"""
+    del agent_key
+    runner = model or LiveModel()
 
-    预处理阶段手动 emit 技能选择事件，Graph 阶段通过 messages 通道流式输出。
-
-    event_callback 为可选异步回调 async def(event: dict)，用于持久化每个 SSE 事件。
-    """
-    async def _emit(event: dict):
-        """发布事件到回调（持久化）并 yield 给上游。"""
-        if event_callback:
-            try:
-                await event_callback(event)
-            except Exception:
-                logger.opt(exception=True).warning("event_callback 执行失败")
-        return event
-
-    msg_start: dict = {"event": "message_start"}
+    start: dict = {"event": "message_start"}
     if conversation_id:
-        msg_start["conversation_id"] = conversation_id
-    yield await _emit(msg_start)
+        start["conversation_id"] = conversation_id
+    yield await _emit(start, event_callback)
 
-    # ── 预处理：技能选择（仅在有技能时才 emit 事件） ──
-    if skills:
-        yield await _emit({
-            "event": "tool_start",
-            "name": "select_skill",
-            "input": {"question": user_message},
-        })
+    messages: list[BaseMessage] = [SystemMessage(content="")]
+    if history_messages:
+        messages.extend(history_messages)
+    messages.append(HumanMessage(content=user_message))
 
-    state, active_names = await _build_initial_state(
+    loaded: list[str] = []
+    mcp_tools = [] if skills else list(tools)
+    finished = False
+
+    for _step in range(_MAX_STEPS):
+        _refresh_system(
+            messages, system_prompt, skills, mcp_tools, offer_load_skill=bool(skills),
+        )
+        decision = await runner.decide(messages)
+        if decision.kind != "tool":
+            text = ""
+            async for piece in runner.stream_speak(messages, done=decision.done):
+                text += piece
+                yield await _emit({"event": "message", "content": piece}, event_callback)
+            messages.append(AIMessage(content=text))
+            if decision.done:
+                finished = True
+                break
+            continue
+
+        name = decision.name.strip()
+        args = _decision_args(decision)
+        yield await _emit({"event": "tool_start", "name": name, "input": args}, event_callback)
+        output = await _run_named_tool(
+            name, args, skills=skills, mcp_tools=mcp_tools, loaded=loaded,
+        )
+        yield await _emit({"event": "tool_end", "name": name, "output": output}, event_callback)
+        call_id = uuid.uuid4().hex
+        messages.append(AIMessage(content="", tool_calls=[{
+            "id": call_id, "name": name, "args": args,
+        }]))
+        messages.append(ToolMessage(content=output, tool_call_id=call_id, name=name))
+        if skills:
+            mcp_tools = _allowed_mcp_tools(tools, skills, loaded)
+
+    if not finished:
+        _refresh_system(
+            messages, system_prompt, skills, mcp_tools, offer_load_skill=bool(skills),
+        )
+        async for piece in runner.stream_speak(messages, done=True):
+            yield await _emit({"event": "message", "content": piece}, event_callback)
+
+    yield await _emit({"event": "message_end"}, event_callback)
+
+
+async def run_agent(
+    system_prompt: str,
+    skills: list[SkillConfig],
+    tools: list[BaseTool],
+    user_message: str,
+    agent_key: str = "",
+    history_messages: list[BaseMessage] | None = None,
+    conversation_id: str | None = None,
+    model: AgentModel | None = None,
+) -> str:
+    """运行 agent，返回最终回复文本。"""
+    parts: list[str] = []
+    async for event in stream_agent(
         system_prompt, skills, tools, user_message,
+        agent_key=agent_key,
         history_messages=history_messages,
-    )
-
-    if skills:
-        yield await _emit({
-            "event": "tool_end",
-            "name": "select_skill",
-            "output": {"skills": active_names},
-        })
-
-    # ── Graph 阶段：LLM ↔ 工具循环 ──
-
-    graph = build_agent_graph()
-
-    # 跟踪已 emit 的 tool_start，避免 tool_call chunk 重复触发
-    emitted_tool_starts: set[str] = set()
-
-    async for mode, data in graph.astream(
-        state, stream_mode=["messages", "updates"],
+        conversation_id=conversation_id,
+        model=model,
     ):
-        if mode == "messages":
-            msg, _metadata = data
-            if not isinstance(msg, AIMessageChunk):
-                continue
-
-            text = _extract_text(msg.content)
-            if text:
-                yield await _emit({"event": "message", "content": text})
-
-            if msg.tool_calls:
-                for tc in msg.tool_calls:
-                    tc_id = tc.get("id", "")
-                    if tc.get("name") and tc_id and tc_id not in emitted_tool_starts:
-                        emitted_tool_starts.add(tc_id)
-                        yield await _emit({
-                            "event": "tool_start",
-                            "name": tc["name"],
-                            "input": tc.get("args", {}),
-                        })
-
-        elif mode == "updates":
-            tool_update = data.get("call_tool") if isinstance(data, dict) else None
-            if not isinstance(tool_update, dict):
-                continue
-
-            for msg in tool_update.get("messages", []):
-                if isinstance(msg, ToolMessage):
-                    yield await _emit({
-                        "event": "tool_end",
-                        "name": msg.name,
-                        "output": msg.content,
-                    })
-
-    yield await _emit({"event": "message_end"})
+        if event.get("event") == "message" and event.get("content"):
+            parts.append(event["content"])
+    return "".join(parts)
