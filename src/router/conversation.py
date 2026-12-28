@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid as uuid_module
-from datetime import datetime as dt, timezone
+from datetime import datetime as dt
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -44,10 +44,9 @@ def _parse_date(raw: str | None) -> dt | None:
     if not raw:
         return None
     try:
-        d = dt.fromisoformat(raw)
-        if d.tzinfo is not None:
-            d = d.astimezone(timezone.utc).replace(tzinfo=None)
-        return d
+        from src.utils.time import as_utc
+
+        return as_utc(dt.fromisoformat(raw))
     except (ValueError, TypeError):
         return None
 

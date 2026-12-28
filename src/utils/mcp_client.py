@@ -45,15 +45,16 @@ class MCPServerConfig(BaseModel):
 async def get_server_info(servers: list[MCPServerConfig]) -> list[ToolServerInfo] | None:
     """连接外部 MCP servers，读取工具列表并包装成 ToolServerInfo 数组。"""
     try:
-        # adapters 接收 dict[str, Connection]，这里由数组在边界处组装。
-        # 创建 client 只保存连接配置，真正连接发生在 list_mcp_tools 的 session 中。
-        mcp_client = MultiServerMCPClient(_connection_map(servers))
         infos: list[ToolServerInfo] = []
+        mcp_servers = [server for server in servers if not _is_openapi(server)]
+        mcp_client = MultiServerMCPClient(_connection_map(mcp_servers)) if mcp_servers else None
         for server in servers:
-            # 获取所有工具列表
-            mcp_tools = await list_mcp_tools(mcp_client, server.name)
-            # 将 MCP 原始工具定义转换为前端展示模型。
-            tools = [mcp_tool_to_tool(tool) for tool in mcp_tools]
+            if _is_openapi(server):
+                tools = await _openapi_info_tools(server)
+            else:
+                assert mcp_client is not None
+                mcp_tools = await list_mcp_tools(mcp_client, server.name)
+                tools = [mcp_tool_to_tool(tool) for tool in mcp_tools]
             infos.append(
                 ToolServerInfo(
                     name=server.name,
@@ -79,9 +80,14 @@ async def test_mcp_connection(servers: list[MCPServerConfig]) -> None:
     """
     try:
         # 能成功拉到工具列表，就认为 MCP server 配置和网络连接可用。
-        mcp_client = MultiServerMCPClient(_connection_map(servers))
+        mcp_servers = [server for server in servers if not _is_openapi(server)]
+        mcp_client = MultiServerMCPClient(_connection_map(mcp_servers)) if mcp_servers else None
         for server in servers:
-            await list_mcp_tools(mcp_client, server.name)
+            if _is_openapi(server):
+                await _openapi_info_tools(server)
+            else:
+                assert mcp_client is not None
+                await list_mcp_tools(mcp_client, server.name)
     except Exception:
         traceback.print_exc()
         raise
@@ -133,6 +139,33 @@ def _connection_endpoint(connection: dict[str, Any]) -> str:
     if "command" in connection:
         return str(connection["command"])
     return ""
+
+
+def _is_openapi(server: MCPServerConfig) -> bool:
+    from src.utils.openapi_tools import is_openapi_connection
+
+    return is_openapi_connection(server.connection)
+
+
+async def _openapi_info_tools(server: MCPServerConfig) -> list[Tool]:
+    from src.utils.openapi_tools import build_openapi_tools, fetch_openapi_spec
+
+    connection = server.connection
+    endpoint = str(connection.get("url") or "")
+    headers = connection.get("headers") or {}
+    spec = await fetch_openapi_spec(endpoint, headers)
+    tools = build_openapi_tools(spec, endpoint=endpoint, headers=headers)
+    infos: list[Tool] = []
+    for tool in tools:
+        metadata = tool.metadata or {}
+        infos.append(Tool(
+            name=tool.name,
+            title=tool.name,
+            description=tool.description,
+            inputSchema=metadata.get("input_schema") or {},
+            outputSchema=metadata.get("output_schema"),
+        ))
+    return infos
 
 
 def _connection_map(servers: list[MCPServerConfig]) -> dict[str, Connection]:

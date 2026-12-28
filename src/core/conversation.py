@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -11,10 +11,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.models.conversation import Conversation, ConversationEvent
-
-
-def _utcnow() -> datetime:
-    return datetime.now(tz=timezone.utc).replace(tzinfo=None)
+from src.utils.time import utcnow
 
 
 # ---------------------------------------------------------------------------
@@ -40,7 +37,7 @@ async def touch_conversation(session: AsyncSession, conversation_id: UUID) -> No
     """更新会话的 last_active_at。"""
     conv = await session.get(Conversation, conversation_id)
     if conv is not None:
-        conv.last_active_at = _utcnow()
+        conv.last_active_at = utcnow()
         session.add(conv)
 
 
@@ -77,7 +74,7 @@ async def list_conversations(
     base = base.where(Conversation.agent_key == agent_key)
 
     if days is not None:
-        since = _utcnow() - timedelta(days=days)
+        since = utcnow() - timedelta(days=days)
         base = base.where(Conversation.last_active_at >= since)
         count_base = count_base.where(Conversation.last_active_at >= since)
 
@@ -124,8 +121,8 @@ async def list_events(
     input_query = (
         base.where(
             or_(
-                ConversationEvent.event["event"].astext == "input",
-                ConversationEvent.event["type"].astext == "input",
+                ConversationEvent.event["event"].as_string() == "input",
+                ConversationEvent.event["type"].as_string() == "input",
             )
         )
         .order_by(ConversationEvent.id.desc())

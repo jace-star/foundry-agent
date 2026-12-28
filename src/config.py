@@ -1,10 +1,12 @@
 from functools import lru_cache
+import json
 import os
 from pathlib import Path
+from typing import Annotated, Any
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # 项目根目录（agent/）
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -98,6 +100,25 @@ class OpenAISettings(EnvSettings):
         default=None,
         validation_alias="OPENAI_MAX_TOKENS",
     )
+    # 发给模型服务的额外 JSON 对象。空则不传。
+    extra_body: Annotated[dict[str, Any], NoDecode] = Field(
+        default_factory=dict,
+        validation_alias="OPENAI_EXTRA_BODY",
+    )
+
+    @field_validator("extra_body", mode="before")
+    @classmethod
+    def _parse_extra_body(cls, value: Any) -> dict[str, Any]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            parsed = json.loads(value)
+            if not isinstance(parsed, dict):
+                raise ValueError("OPENAI_EXTRA_BODY 必须是 JSON 对象")
+            return parsed
+        raise ValueError("OPENAI_EXTRA_BODY 必须是 JSON 对象")
 
 
 class DatabaseSettings(EnvSettings):

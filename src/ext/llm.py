@@ -19,4 +19,6 @@ def get_llm() -> ChatOpenAI:
     }
     if settings.openai.max_tokens is not None:
         kwargs["max_tokens"] = settings.openai.max_tokens
+    if settings.openai.extra_body:
+        kwargs["extra_body"] = settings.openai.extra_body
     return ChatOpenAI(**kwargs)

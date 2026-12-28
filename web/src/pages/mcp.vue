@@ -23,7 +23,7 @@ import {
   listMCPServers,
 } from "@/service";
 
-type TransportType = "http" | "stdio";
+type TransportType = "http" | "openapi" | "stdio";
 
 // 服务列表与当前详情状态。
 const servers = ref<MCPServerConfig[]>([]);
@@ -149,13 +149,13 @@ async function removeServer(name: string) {
 
 // 根据传输方式组装连接配置。
 function buildConnection() {
-  if (form.transport === "http") {
+  if (form.transport === "http" || form.transport === "openapi") {
     const url = form.url.trim();
     if (!url) {
-      throw new Error("请输入 HTTP 地址");
+      throw new Error(form.transport === "openapi" ? "请输入 OpenAPI 地址" : "请输入 HTTP 地址");
     }
     return {
-      transport: "http",
+      transport: form.transport,
       url,
       headers: parseJsonObject(form.headers, "Headers"),
     };
@@ -377,12 +377,15 @@ function errorMessage(error: unknown, fallback: string) {
           <el-input v-model="form.description" placeholder="天气查询、文件系统、知识库" />
         </el-form-item>
         <el-form-item label="连接方式">
-          <el-segmented v-model="form.transport" :options="['http', 'stdio']" />
+          <el-segmented v-model="form.transport" :options="['http', 'openapi', 'stdio']" />
         </el-form-item>
 
-        <template v-if="form.transport === 'http'">
-          <el-form-item label="URL">
-            <el-input v-model="form.url" placeholder="http://localhost:8000/mcp" />
+        <template v-if="form.transport === 'http' || form.transport === 'openapi'">
+          <el-form-item :label="form.transport === 'openapi' ? 'OpenAPI 地址' : 'URL'">
+            <el-input
+              v-model="form.url"
+              :placeholder="form.transport === 'openapi' ? 'http://localhost:8080/v3/api-docs' : 'http://localhost:8000/mcp'"
+            />
           </el-form-item>
           <el-form-item label="Headers">
             <el-input v-model="form.headers" type="textarea" :rows="5" />

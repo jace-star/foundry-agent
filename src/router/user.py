@@ -18,6 +18,7 @@ from src.core.auth.user import (
 )
 from src.ext.database import get_session
 from src.ext.redis import get_redis
+from src.utils.time import utcnow
 from src.models.user import (
     LoginResponse,
     User,
@@ -107,9 +108,7 @@ async def change_password(
         )
 
     user.password = hash_password(payload.new_password)
-    from src.models.user import _utcnow
-
-    user.updated_at = _utcnow()
+    user.updated_at = utcnow()
     await session.flush()
     return {"message": "密码修改成功"}
 
@@ -179,9 +178,7 @@ async def update_user(user_id: str, payload: UserUpdateRequest, session: Session
     for field, value in update_data.items():
         setattr(user, field, value)
 
-    from src.models.user import _utcnow
-
-    user.updated_at = _utcnow()
+    user.updated_at = utcnow()
     await session.flush()
     await session.refresh(user)
     return UserPublic.model_validate(user)
